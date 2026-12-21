@@ -1,0 +1,7 @@
+{
+  "name": "dev-pipeline-sandbox",
+  "compatibility_date": "2026-12-21",
+  "assets": { "directory": "./public" },
+  "preview_urls": true,
+  "previews": {}
+}
