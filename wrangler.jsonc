@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Workers Builds에 연결된 Worker 이름과 일치해야 함
+  "name": "dev-pipeline-sandbox",
+  "compatibility_date": "2026-12-01",
+  // 정적 에셋 전용 Worker (스크립트 없음)
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page"
+  }
+}
