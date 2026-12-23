@@ -3,13 +3,112 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>dev-pipeline-sandbox</title>
+  <title>정기구독 지출 계산 · 해지 리마인더</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.6; }
+    :root { --fg:#1d2330; --muted:#667085; --line:#e4e7ec; --bg:#f7f8fa; --accent:#3559e0; --warn:#c2410c; --danger:#b42318; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; color: var(--fg); background: var(--bg); }
+    h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+    h2 { font-size: 1.1rem; margin: 0 0 .75rem; }
+    p.sub { margin: 0 0 1.5rem; color: var(--muted); }
+    section { background: #fff; border: 1px solid var(--line); border-radius: .75rem; padding: 1rem 1.25rem; margin-bottom: 1rem; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; }
+    .stat { border: 1px solid var(--line); border-radius: .5rem; padding: .5rem .75rem; }
+    .stat .label { font-size: .8rem; color: var(--muted); }
+    .stat .value { font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    form .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .75rem; }
+    label { display: flex; flex-direction: column; font-size: .85rem; color: var(--muted); gap: .2rem; }
+    label.inline { flex-direction: row; align-items: center; gap: .4rem; color: var(--fg); }
+    input, select, textarea { font: inherit; padding: .4rem .5rem; border: 1px solid var(--line); border-radius: .4rem; color: var(--fg); background: #fff; }
+    textarea { resize: vertical; min-height: 2.5rem; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+    button { font: inherit; padding: .4rem .8rem; border-radius: .4rem; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.danger { color: var(--danger); }
+    .cards { display: grid; gap: .6rem; }
+    .card { border: 1px solid var(--line); border-radius: .6rem; padding: .6rem .8rem; display: grid; grid-template-columns: 4.5rem 1fr auto; gap: .75rem; align-items: center; }
+    .card.soon { border-color: var(--warn); }
+    .card.past { opacity: .7; }
+    .dday { font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; }
+    .card.soon .dday { color: var(--warn); }
+    .name { font-weight: 600; }
+    .meta, .memo { font-size: .85rem; color: var(--muted); }
+    .badge { display: inline-block; font-size: .7rem; padding: 0 .4rem; border-radius: 1rem; background: #fef0c7; color: #93370d; margin-left: .3rem; vertical-align: middle; }
+    .card .btns { display: flex; gap: .3rem; }
+    .empty { color: var(--muted); }
+    #message { min-height: 1.5rem; font-size: .9rem; color: var(--accent); }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
-  <h1>dev-pipeline-sandbox</h1>
-  <p>Cloudflare Workers 정적 에셋으로 배포된 페이지입니다.</p>
+  <h1>정기구독 지출 계산 · 해지 리마인더</h1>
+  <p class="sub">구독 내역은 이 브라우저(localStorage)에만 저장됩니다. 주기적으로 JSON 백업을 받아 두세요.</p>
+
+  <section aria-labelledby="dash-title">
+    <h2 id="dash-title">예상 지출</h2>
+    <div class="stats">
+      <div class="stat"><div class="label">월간 예상 총지출</div><div class="value" id="stat-monthly">0원</div></div>
+      <div class="stat"><div class="label">연간 예상 총지출</div><div class="value" id="stat-yearly">0원</div></div>
+      <div class="stat"><div class="label">구독 수</div><div class="value" id="stat-count">0개</div></div>
+      <div class="stat"><div class="label">7일 내 결제</div><div class="value" id="stat-soon">0건</div></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="form-title">
+    <h2 id="form-title">구독 등록</h2>
+    <form id="sub-form" autocomplete="off">
+      <input type="hidden" name="id">
+      <div class="grid">
+        <label>서비스명
+          <input name="name" required maxlength="100" placeholder="예: 넷플릭스">
+        </label>
+        <label>금액(원)
+          <input name="amount" type="number" required min="0" max="10000000000" step="any" inputmode="decimal" placeholder="예: 13500">
+        </label>
+        <label>결제 주기
+          <select name="cycle">
+            <option value="monthly">매월</option>
+            <option value="yearly">매년</option>
+            <option value="weekly">매주</option>
+          </select>
+        </label>
+        <label>다음 결제일 (체험은 종료일)
+          <input name="nextDate" type="date" required>
+        </label>
+        <label>리마인더 (결제 며칠 전)
+          <input name="remindDays" type="number" min="0" max="60" step="1" value="3">
+        </label>
+        <label>메모
+          <textarea name="memo" maxlength="500" placeholder="해지 방법, 계정 등"></textarea>
+        </label>
+      </div>
+      <div class="actions">
+        <label class="inline"><input type="checkbox" name="trial"> 무료 체험 중 (종료일 1회만 알림)</label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary" id="submit-btn">등록</button>
+        <button type="button" id="cancel-edit" class="hidden">수정 취소</button>
+      </div>
+    </form>
+  </section>
+
+  <section aria-labelledby="list-title">
+    <h2 id="list-title">결제 임박 순</h2>
+    <div class="cards" id="cards"></div>
+    <p class="empty" id="empty">등록된 구독이 없습니다.</p>
+  </section>
+
+  <section aria-labelledby="tools-title">
+    <h2 id="tools-title">내보내기 · 백업</h2>
+    <div class="actions">
+      <button type="button" id="export-ics">리마인더 일정(.ics) 내보내기</button>
+      <button type="button" id="export-json">JSON 백업</button>
+      <button type="button" id="import-json">JSON 복원</button>
+      <input type="file" id="import-file" accept="application/json,.json" class="hidden">
+    </div>
+    <p id="message" role="status" aria-live="polite"></p>
+  </section>
+
+  <script src="app.js"></script>
 </body>
 </html>
