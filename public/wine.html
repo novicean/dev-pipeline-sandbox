@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>와인 셀러 MVP</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 56rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    section { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+    table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+    th, td { border-bottom: 1px solid #eee; padding: .3rem; text-align: left; vertical-align: top; }
+    input, select, textarea, button { font: inherit; }
+    textarea { width: 100%; box-sizing: border-box; }
+    .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+    .muted { color: #666; font-size: .85rem; }
+    #qa-log p { margin: .2rem 0; }
+    .q { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>와인 셀러 MVP</h1>
+  <p class="muted">데이터는 이 브라우저(localStorage)에만 저장됩니다. 외부 서버로 전송하지 않습니다.</p>
+
+  <section>
+    <h2>1. 동기화 (CSV 가져오기 / 내보내기)</h2>
+    <p class="muted">Vivino 데이터 내보내기 CSV 또는 CellarTracker CSV를 선택하면 생산자+이름+빈티지 기준으로 병합(upsert)합니다. 기존 테이스팅 노트는 유지됩니다.</p>
+    <div class="row">
+      <select id="src">
+        <option value="auto">자동 감지</option>
+        <option value="vivino">Vivino</option>
+        <option value="cellartracker">CellarTracker</option>
+      </select>
+      <input type="file" id="file" accept=".csv,text/csv">
+      <button id="export">홈랩 DB용 CSV 내보내기</button>
+    </div>
+    <p id="sync-msg" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>2. 와인 목록</h2>
+    <form id="add" class="row">
+      <input name="producer" placeholder="생산자" required>
+      <input name="name" placeholder="와인명" required>
+      <input name="vintage" placeholder="빈티지" size="5">
+      <input name="qty" type="number" min="0" value="1" style="width:4rem">
+      <button>추가</button>
+    </form>
+    <table>
+      <thead><tr><th>생산자</th><th>와인</th><th>빈티지</th><th>지역</th><th>수량</th><th>노트</th><th></th></tr></thead>
+      <tbody id="list"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>3. 테이스팅 노트 (질문형)</h2>
+    <div class="row">
+      <select id="note-wine"></select>
+      <button id="start">질문 시작</button>
+    </div>
+    <div id="qa-log"></div>
+    <form id="qa" class="row" hidden>
+      <span id="qa-q" class="q"></span>
+      <input id="qa-a" style="flex:1" autocomplete="off">
+      <button>다음</button>
+      <button type="button" id="skip">건너뛰기</button>
+    </form>
+    <textarea id="note-out" rows="8" readonly placeholder="완성된 노트가 여기에 표시됩니다 (텔레그램 등에 붙여넣기 가능)"></textarea>
+  </section>
+
+<script>
+(() => {
+  const KEY = 'wine-cellar-v1';
+  const $ = (id) => document.getElementById(id);
+  let wines = [];
+  try { wines = JSON.parse(localStorage.getItem(KEY)) || []; } catch { wines = []; }
+  const save = () => localStorage.setItem(KEY, JSON.stringify(wines));
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const keyOf = (w) => [norm(w.producer), norm(w.name), norm(w.vintage)].join('|');
+
+  // ---- CSV ----
+  function parseCSV(text) {
+    const rows = []; let row = [], cur = '', q = false;
+    text = text.replace(/^\uFEFF/, '');
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) {
+        if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+        else cur += c;
+      } else if (c === '"') q = true;
+      else if (c === ',') { row.push(cur); cur = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(cur); rows.push(row); row = []; cur = '';
+      } else cur += c;
+    }
+    if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+    return rows.filter((r) => r.some((v) => v.trim() !== ''));
+  }
+  const esc = (v) => { v = String(v ?? ''); return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+
+  const MAPS = {
+    vivino: { producer: ['winery'], name: ['wine name'], vintage: ['vintage'], region: ['region'], country: ['country'],
+              type: ['wine type'], rating: ['your rating'], review: ['your review', 'personal note'] },
+    cellartracker: { producer: ['producer'], name: ['wine'], vintage: ['vintage'], region: ['region', 'appellation'],
+              country: ['country'], type: ['type', 'color'], qty: ['quantity', 'qty'], location: ['location'], varietal: ['varietal'] },
+  };
+  function detect(headers) {
+    const h = headers.map(norm);
+    if (h.includes('winery') && h.includes('wine name')) return 'vivino';
+    if (h.includes('producer') && h.includes('wine')) return 'cellartracker';
+    return null;
+  }
+  function importCSV(text, src) {
+    const rows = parseCSV(text);
+    if (rows.length < 2) throw new Error('데이터 행이 없습니다.');
+    const headers = rows[0].map(norm);
+    const kind = src === 'auto' ? detect(rows[0]) : src;
+    if (!kind) throw new Error('형식을 감지하지 못했습니다. 소스를 직접 선택하세요.');
+    const map = MAPS[kind];
+    const idx = {};
+    for (const [f, aliases] of Object.entries(map)) idx[f] = headers.findIndex((h) => aliases.includes(h));
+    if (idx.producer < 0 || idx.name < 0) throw new Error(`${kind} 필수 열(생산자/와인명)이 없습니다.`);
+    const byKey = new Map(wines.map((w) => [keyOf(w), w]));
+    let added = 0, updated = 0;
+    for (const r of rows.slice(1)) {
+      const w = {};
+      for (const f in idx) if (idx[f] >= 0 && (r[idx[f]] || '').trim()) w[f] = r[idx[f]].trim();
+      if (!w.producer || !w.name) continue;
+      if (w.qty !== undefined) w.qty = parseInt(w.qty, 10) || 0;
+      const k = keyOf(w), ex = byKey.get(k);
+      if (ex) { Object.assign(ex, w, { notes: ex.notes }); ex.source = kind; updated++; }
+      else { const nw = { id: crypto.randomUUID(), qty: 1, notes: [], ...w, source: kind }; wines.push(nw); byKey.set(k, nw); added++; }
+    }
+    save(); render();
+    return `${kind}: ${added}건 추가, ${updated}건 갱신`;
+  }
+  function exportCSV() {
+    const cols = ['id', 'producer', 'name', 'vintage', 'region', 'country', 'type', 'varietal', 'qty', 'location', 'rating', 'source', 'last_note'];
+    const lines = [cols.join(',')];
+    for (const w of wines) {
+      const last = (w.notes || []).slice(-1)[0];
+      lines.push(cols.map((c) => esc(c === 'last_note' ? (last ? last.text : '') : w[c])).join(','));
+    }
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'wine-cellar.csv'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  // ---- 목록 렌더 (textContent만 사용: 가져온 CSV 값의 HTML 주입 방지) ----
+  function td(text) { const e = document.createElement('td'); e.textContent = text ?? ''; return e; }
+  function render() {
+    const tb = $('list'); tb.replaceChildren();
+    const sel = $('note-wine'); sel.replaceChildren();
+    for (const w of wines) {
+      const tr = document.createElement('tr');
+      tr.append(td(w.producer), td(w.name), td(w.vintage), td([w.region, w.country].filter(Boolean).join(', ')));
+      const qtd = document.createElement('td');
+      const qi = document.createElement('input');
+      qi.type = 'number'; qi.min = '0'; qi.value = w.qty ?? 0; qi.style.width = '4rem';
+      qi.onchange = () => { w.qty = parseInt(qi.value, 10) || 0; save(); };
+      qtd.append(qi); tr.append(qtd, td(String((w.notes || []).length)));
+      const dtd = document.createElement('td');
+      const del = document.createElement('button'); del.textContent = '삭제';
+      del.onclick = () => { if (confirm('삭제할까요?')) { wines = wines.filter((x) => x !== w); save(); render(); } };
+      dtd.append(del); tr.append(dtd); tb.append(tr);
+      const o = document.createElement('option');
+      o.value = w.id; o.textContent = `${w.producer} ${w.name} ${w.vintage || ''}`.trim();
+      sel.append(o);
+    }
+  }
+
+  // ---- 질문형 테이스팅 노트 ----
+  const QUESTIONS = [
+    ['date', '시음 날짜는? (비우면 오늘)'],
+    ['appearance', '외관(색/농도)은 어땠나요?'],
+    ['nose', '어떤 향이 났나요? (과일, 꽃, 오크 등)'],
+    ['palate', '맛은? (당도/산도/탄닌/바디)'],
+    ['finish', '여운은 얼마나 길었나요?'],
+    ['pairing', '함께 먹은 음식은?'],
+    ['score', '점수는? (1~5)'],
+    ['summary', '한 줄 총평은?'],
+  ];
+  const LABELS = { date: '날짜', appearance: '외관', nose: '향', palate: '맛', finish: '여운', pairing: '페어링', score: '점수', summary: '총평' };
+  let qa = null;
+  function ask() {
+    const [, q] = QUESTIONS[qa.step];
+    $('qa-q').textContent = q; $('qa-a').value = ''; $('qa-a').focus();
+  }
+  function logLine(q, a) {
+    const p = document.createElement('p');
+    p.textContent = `Q. ${q}  →  ${a || '(건너뜀)'}`; $('qa-log').append(p);
+  }
+  function answer(a) {
+    const [k, q] = QUESTIONS[qa.step];
+    logLine(q, a);
+    if (a) qa.ans[k] = a;
+    if (++qa.step < QUESTIONS.length) return ask();
+    finish();
+  }
+  function finish() {
+    const w = wines.find((x) => x.id === qa.wineId);
+    if (!w) { $('qa').hidden = true; qa = null; return alert('대상 와인이 삭제되었습니다.'); }
+    if (!qa.ans.date) qa.ans.date = new Date().toISOString().slice(0, 10);
+    const text = [`🍷 ${w.producer} ${w.name} ${w.vintage || ''}`.trim(),
+      ...QUESTIONS.filter(([k]) => qa.ans[k] && k !== 'date').map(([k]) => `- ${LABELS[k]}: ${qa.ans[k]}`)].join('\n');
+    w.notes = w.notes || [];
+    w.notes.push({ date: qa.ans.date, ...qa.ans, text: `[${qa.ans.date}] ` + text });
+    const s = parseFloat(qa.ans.score); if (s >= 1 && s <= 5) w.rating = String(s);
+    save(); render();
+    $('note-out').value = `[${qa.ans.date}]\n` + text;
+    $('qa').hidden = true; qa = null;
+  }
+
+  // ---- 이벤트 ----
+  $('file').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try { $('sync-msg').textContent = importCSV(await f.text(), $('src').value); }
+    catch (err) { $('sync-msg').textContent = '오류: ' + err.message; }
+    e.target.value = '';
+  };
+  $('export').onclick = exportCSV;
+  $('add').onsubmit = (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const w = { id: crypto.randomUUID(), producer: fd.get('producer').trim(), name: fd.get('name').trim(),
+                vintage: fd.get('vintage').trim(), qty: parseInt(fd.get('qty'), 10) || 0, notes: [], source: 'manual' };
+    const ex = wines.find((x) => keyOf(x) === keyOf(w));
+    if (ex) ex.qty = (ex.qty || 0) + w.qty; else wines.push(w);
+    save(); render(); e.target.reset();
+  };
+  $('start').onclick = () => {
+    const id = $('note-wine').value;
+    if (!id) return alert('먼저 와인을 추가하거나 가져오세요.');
+    qa = { wineId: id, step: 0, ans: {} };
+    $('qa-log').replaceChildren(); $('note-out').value = ''; $('qa').hidden = false; ask();
+  };
+  $('qa').onsubmit = (e) => { e.preventDefault(); answer($('qa-a').value.trim()); };
+  $('skip').onclick = () => answer('');
+
+  render();
+})();
+</script>
+</body>
+</html>
